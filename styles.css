@@ -111,6 +111,7 @@ h1:focus, h1:focus-visible { outline: none; }
   padding-top: 20px;
   position: sticky;
   bottom: 0;
+  z-index: 1100;   /* above map layers */
   background: linear-gradient(to bottom, rgba(255, 255, 255, 0), var(--paper) 18px);
 }
 
@@ -357,7 +358,8 @@ h1:focus, h1:focus-visible { outline: none; }
 
 /* ---------- Map pin ---------- */
 
-.pinmap { position: relative; }
+.pinmap { position: relative; isolation: isolate; }
+.pinmap .map { height: 42vh; min-height: 240px; }
 .map {
   height: 52vh;
   min-height: 280px;
@@ -696,6 +698,7 @@ h1:focus, h1:focus-visible { outline: none; }
   padding: 14px;
   margin-bottom: 16px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);   /* never wider than the screen */
   gap: 12px;
 }
 @media (min-width: 760px) {
@@ -815,3 +818,50 @@ h1:focus, h1:focus-visible { outline: none; }
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   .spinner { animation: spin 1.8s linear infinite !important; }
 }
+
+/* ---------- Interim location step (FR-57 to FR-62) ---------- */
+
+.fieldnote { margin: 6px 0 14px; min-height: 1.3em; font-size: 15px; color: var(--muted); }
+.fieldnote:empty { margin-bottom: 8px; }
+.fieldnote.ok { color: var(--neem); font-weight: 600; }
+.fieldnote.bad { color: var(--danger); font-weight: 600; }
+
+/* The steps are instructions, not buttons, so no tint (NFR-26). */
+.howto {
+  margin: 0 0 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 15px;
+}
+.howto-title { margin: 0 0 6px; font-weight: 700; }
+.howto ol { margin: 0; padding-left: 22px; display: grid; gap: 4px; }
+
+.quote {
+  margin: 14px 0 0;
+  padding: 10px 14px;
+  border-left: 4px solid var(--turmeric);
+  color: var(--ink);
+  font-style: italic;
+}
+
+/* The pin on the confirm screen (draggable for camera photos). */
+.pin-marker { background: none; border: 0; }
+.pin-marker span {
+  display: block;
+  width: 34px;
+  height: 34px;
+  background: var(--danger);
+  border: 3px solid #fff;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+.leaflet-marker-draggable.pin-marker { cursor: grab; }
+
+/* Admin: placing a described sighting's pin (FR-63). */
+.placer { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+.placer .map { height: 340px; min-height: 0; }
+.placer .searchrow { margin-top: 10px; }
+.placer .card-actions { margin-top: 10px; }
+.locnote { display: block; margin-top: 4px; font-style: italic; }

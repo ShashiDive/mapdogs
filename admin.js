@@ -2,6 +2,8 @@
 // Requirement IDs refer to the Phase 1 requirements document.
 import * as api from './api.js';
 import { makeZip, toCsv } from './zip.js';
+import { loadLeaflet } from './photo.js';
+import { findLink, isMapsLink, resolveLink } from './mapslink.js';
 
 const app = document.getElementById('app');
 
@@ -10,7 +12,9 @@ let tab = null;
 let handlers = {};
 let flashMsg = null;
 const counts = { screening: null, review: null };
-const review = { queue: null, urls: {}, chooser: null, chooserDogs: [], chooserUrls: {}, rejecting: null };
+const review = { queue: null, urls: {}, chooser: null, chooserDogs: [], chooserUrls: {}, rejecting: null, placing: null };
+const PUNE = { lat: 18.5204, lng: 73.8567 };
+let placerMap = null;
 const dogs = { search: '', list: null, urls: {}, openId: null, detail: null, detailUrls: {} };
 
 const TABS = [
@@ -49,6 +53,8 @@ function errorText(e) {
     network: "Couldn't reach the server. Check the internet connection and try again.",
     not_allowed: "This account isn't allowed to do that.",
     needs_dog: 'Choose which dog this is before approving.',
+    needs_location: 'Place this sighting on the map before approving.',
+    bad_location: "That spot isn't valid.",
     wrong_status: 'Someone else already handled this one. The list has been refreshed.',
     dog_not_found: "That dog wasn't found. Check the ID, like PUN-0007.",
     same_dog: "That's the same dog.",
@@ -92,6 +98,7 @@ function flash(text) { flashMsg = { kind: 'ok', text }; }
 // ---------------------------------------------------------------------
 
 function render(content, h = {}) {
+  if (placerMap) { placerMap.remove(); placerMap = null; }
   handlers = {
     tab: (el) => showTab(el.dataset.value),
     signout: async () => { await api.sb.auth.signOut(); me = null; showLogin(); },
@@ -199,17 +206,35 @@ function photoTile(p, urls, withFlag, extra = '') {
     </figure>`;
 }
 
-function facts(s) {
-  const src = { live: 'phone location', exif: "photo's GPS", manual: 'pin dropped by hand' }[s.location_source] || s.location_source;
+// How the location was given (FR-63).
+function locationLine(s) {
+  const src = {
+    live: 'phone location, confirmed',
+    live_moved: 'phone location, pin moved by the contributor',
+    link: 'a pasted Google Maps link',
+    description: 'a description only',
+    exif: "photo's GPS",
+    manual: 'pin dropped by hand',
+  }[s.location_source] || s.location_source;
   const acc = s.accuracy_m != null ? `, about ${Math.round(s.accuracy_m)} m` : '';
+  const link = s.location_link && /^https:\/\//.test(s.location_link)
+    ? ` <a href="${esc(s.location_link)}" target="_blank" rel="noopener noreferrer">Their link</a>` : '';
+  const pin = s.lat != null
+    ? ` <a href="https://www.google.com/maps?q=${s.lat},${s.lng}" target="_blank" rel="noopener">Open the ${s.pin_placed ? 'placed' : 'exact'} spot</a>${s.pin_placed ? ' <span class="chip ok">Pin placed by admin</span>' : ''}`
+    : ' <span class="chip review">Needs a pin</span>';
+  const note = s.location_text
+    ? `<span class="locnote">${s.location_source === 'description' ? 'Description' : 'Note'}: “${esc(s.location_text)}”</span>` : '';
+  return `<li>Location from ${src}${acc}${s.accuracy_flag ? ' <span class="chip review">Rough location</span>' : ''}.${link}${pin}${note}</li>`;
+}
+
+function facts(s) {
   const checks = ['ear_notch', 'collar', 'injured']
     .filter((k) => s[k])
     .map((k) => `${{ ear_notch: 'Ear notch', collar: 'Collar', injured: 'Injured' }[k]}: ${ANSWER[s[k]] || s[k]}`);
   return `<ul class="facts">
       <li>From <strong>${esc(s.contributor.nickname)} #${esc(s.contributor.tag)}</strong>${s.contributor.blocked ? ' <span class="chip no">Blocked</span>' : ''}</li>
       <li>Sent ${when(s.created_at)}${Math.abs(new Date(s.captured_at) - new Date(s.created_at)) > 3600000 ? `, photo taken ${when(s.captured_at)}` : ''}</li>
-      <li>Location from ${src}${acc}${s.accuracy_flag ? ' <span class="chip review">Rough location</span>' : ''}.
-        <a href="https://www.google.com/maps?q=${s.lat},${s.lng}" target="_blank" rel="noopener">Open the exact spot</a></li>
+      ${locationLine(s)}
       ${checks.length ? `<li>${checks.join(', ')}${s.injured === 'yes' ? ' <span class="chip no">Needs help?</span>' : ''}</li>` : ''}
     </ul>`;
 }
@@ -320,7 +345,42 @@ function chooserPanel(s) {
     </div>`;
 }
 
+// Place a described sighting on the map, or move a pin (FR-63).
+function placerPanel(s) {
+  return `<div class="placer">
+      <p class="label">${s.lat == null ? 'Place this sighting on the map' : 'Move this pin'}</p>
+      ${s.location_text ? `<p class="quote">${esc(s.location_text)}</p>` : ''}
+      <p class="hint">Move the map until the pin sits on the spot. Or find it in Google Maps, press and hold, Share, copy the link and paste it below.</p>
+      <div class="pinmap"><div id="placemap" class="map">Loading map…</div><span class="pin-center" aria-hidden="true"></span></div>
+      <div class="searchrow">
+        <input id="placelink" type="url" placeholder="Paste a Google Maps link" data-enter="placelink">
+        ${btn('placelink', 'Go to link', 'small')}
+      </div>
+      <p class="error" id="place-error" role="alert" hidden></p>
+      <div class="card-actions">
+        ${btn('saveplace', 'Save this spot', 'primary', `data-id="${s.id}" disabled`)}
+        ${btn('closeplacer', 'Cancel', 'ghost')}
+      </div>
+    </div>`;
+}
+
+async function initPlacer(s) {
+  const L = await loadLeaflet();
+  const el = document.getElementById('placemap');
+  if (!el || review.placing !== s.id) return;
+  el.textContent = '';
+  const start = s.lat != null ? { lat: s.lat, lng: s.lng } : PUNE;
+  placerMap = L.map(el).setView([start.lat, start.lng], s.lat != null ? 17 : 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+  }).addTo(placerMap);
+  const save = app.querySelector('[data-act="saveplace"]');
+  if (save) save.disabled = false;
+}
+
 function paintReview() {
+  if (placerMap) { placerMap.remove(); placerMap = null; }
   const q = review.queue;
   if (!q.length) {
     return render('<p class="empty">Nothing to review. Sightings arrive here once the Screener clears them.</p>');
@@ -336,11 +396,16 @@ function paintReview() {
             ${btn('openchooser', s.dog ? 'Change dog' : 'Choose dog', 'small', `data-id="${s.id}"`)}
           </div>
           ${review.chooser === s.id ? chooserPanel(s) : ''}
+          <div class="dogrow">
+            ${s.lat == null ? '<span class="chip review">Not on the map yet</span>' : '<span>Pin set</span>'}
+            ${btn('openplacer', s.lat == null ? 'Place pin' : 'Move pin', 'small', `data-id="${s.id}"`)}
+          </div>
+          ${review.placing === s.id ? placerPanel(s) : ''}
           ${review.rejecting === s.id ? `<div class="reasons"><p class="label">Reason for rejecting</p>
               <div class="chiprow">${REASONS.map((r) => `<button type="button" class="fchip" data-act="reject" data-id="${s.id}" data-reason="${esc(r)}">${r}</button>`).join('')}</div>
               ${btn('cancelreject', 'Cancel', 'ghost')}</div>` : `
           <div class="card-actions">
-            ${btn('approve', 'Approve', 'primary', `data-id="${s.id}"${s.dog ? '' : ' disabled'}`)}
+            ${btn('approve', 'Approve', 'primary', `data-id="${s.id}"${s.dog && s.lat != null ? '' : ' disabled'}`)}
             ${btn('startreject', 'Reject', 'secondary', `data-id="${s.id}"`)}
             ${btn('block', s.contributor.blocked ? 'Unblock contributor' : 'Block contributor', 'ghost', `data-cid="${s.contributor.id}" data-blocked="${s.contributor.blocked}"`)}
           </div>`}
@@ -356,6 +421,7 @@ function paintReview() {
       const s = q.find((x) => x.id === el.dataset.id);
       review.chooser = s.id;
       review.rejecting = null;
+      review.placing = null;
       review.chooserDogs = await api.rpc('admin_dogs', { p_search: null, p_lat: s.lat, p_lng: s.lng });
       review.chooserUrls = await api.photoUrls(review.chooserDogs.map((d) => d.thumb_path));
       paintReview();
@@ -374,6 +440,38 @@ function paintReview() {
     pickdog: async (el) => setDog(Number(el.dataset.dog), null),
     newdog: async () => setDog(null, app.querySelector('#newname').value.trim()),
     closechooser: () => { review.chooser = null; paintReview(); },
+    openplacer: (el) => {
+      review.placing = el.dataset.id;
+      review.chooser = null;
+      review.rejecting = null;
+      paintReview();
+      document.getElementById(`s-${el.dataset.id}`)?.scrollIntoView({ block: 'start' });
+    },
+    closeplacer: () => { review.placing = null; paintReview(); },
+    placelink: async () => {
+      const input = app.querySelector('#placelink');
+      const errEl = app.querySelector('#place-error');
+      const url = findLink(input.value) || input.value.trim();
+      errEl.hidden = true;
+      if (!isMapsLink(url)) { errEl.textContent = "That doesn't look like a Google Maps link."; errEl.hidden = false; return; }
+      try {
+        const spot = await resolveLink(url);
+        if (placerMap) placerMap.setView([spot.lat, spot.lng], 18);
+      } catch (e) {
+        errEl.textContent = e.code === 'network' ? "Couldn't check the link. Try again." : "Couldn't find a spot in that link.";
+        errEl.hidden = false;
+      }
+    },
+    saveplace: async (el) => {
+      if (!placerMap) return;
+      el.disabled = true;
+      const c = placerMap.getCenter();
+      const updated = await api.rpc('admin_set_location', { p_submission: el.dataset.id, p_lat: c.lat, p_lng: c.lng });
+      review.queue = review.queue.map((x) => (x.id === updated.id ? updated : x));
+      review.placing = null;
+      flash('Pin saved.');
+      paintReview();
+    },
     approve: async (el) => {
       el.disabled = true;
       await api.rpc('review_approve', { p_id: el.dataset.id });
@@ -382,7 +480,7 @@ function paintReview() {
       flash('Approved. It now shows on the public map.');
       paintReview();
     },
-    startreject: (el) => { review.rejecting = el.dataset.id; review.chooser = null; paintReview(); },
+    startreject: (el) => { review.rejecting = el.dataset.id; review.chooser = null; review.placing = null; paintReview(); },
     cancelreject: () => { review.rejecting = null; paintReview(); },
     reject: async (el) => {
       await api.rpc('review_reject', { p_id: el.dataset.id, p_reason: el.dataset.reason });
@@ -393,6 +491,11 @@ function paintReview() {
       paintReview();
     },
     block: (el) => toggleBlock(el, showReview),
+  });
+  const placing = review.placing && q.find((x) => x.id === review.placing);
+  if (placing) initPlacer(placing).catch(() => {
+    const el = document.getElementById('placemap');
+    if (el) el.textContent = "Couldn't load the map. Check the internet connection.";
   });
 }
 
