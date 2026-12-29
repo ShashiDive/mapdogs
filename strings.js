@@ -94,6 +94,7 @@ const en = {
   where_pin_far: 'This pin is outside Pune. Check it is the right spot.',
   where_confirm_pin: 'Confirm pin',
   where_pin_done: 'Pin confirmed ✓',
+  where_clear_link: 'Clear the link',
   where_remove_pin: 'Remove pin',
   where_title: 'Where did you see this dog?',
   where_link_label: 'Google Maps link',

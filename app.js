@@ -612,9 +612,12 @@ screens.where = () => {
         <button type="button" class="btn small" data-act="confirmpin"></button>
         <button type="button" class="btn small secondary" data-act="removepin">${t('where_remove_pin')}</button>
       </div>` : `
-      <label class="field"><span>${t('where_link_label')}</span>
+      <div class="field"><label for="maplink">${t('where_link_label')}</label>
+      <div class="inputwrap">
         <input id="maplink" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
-               maxlength="600" placeholder="${t('where_link_placeholder')}" value="${esc(w.link)}"></label>
+               maxlength="600" placeholder="${t('where_link_placeholder')}" value="${esc(w.link)}">
+        <button type="button" class="clearbtn" data-act="clearlink" aria-label="${t('where_clear_link')}"${w.link ? '' : ' hidden'}>✕</button>
+      </div></div>
       <p class="fieldnote" id="link-status" role="status"></p>
       <details class="howto"${w.link ? '' : ' open'}>
         <summary class="howto-title">${t('where_howto')}</summary>
@@ -632,8 +635,15 @@ screens.where = () => {
   }), {
     next: whereNext,
     confirmpin: () => { if (draft.pin) { draft.pin.confirmed = true; refreshWhere(); } },
+    clearlink: () => {
+      const el = app.querySelector('#maplink');
+      el.value = '';
+      draft.linkTried = '';   // the same link can be pasted again
+      el.dispatchEvent(new Event('input'));
+      el.focus();
+    },
     removepin: () => {
-      if (draft.pin && draft.pin.source === 'google_link') draft.linkState = 'removed';
+      if (draft.pin && draft.pin.source === 'google_link') { draft.linkState = 'removed'; draft.linkTried = ''; }
       draft.pin = null;
       screens.where();
     },
@@ -661,6 +671,7 @@ screens.where = () => {
     let timer = null;
     linkEl.addEventListener('input', () => {
       draft.where.link = linkEl.value;
+      app.querySelector('[data-act="clearlink"]').hidden = !linkEl.value;
       clearTimeout(timer);
       const raw = linkEl.value.trim();
       const url = findLink(raw) || raw;

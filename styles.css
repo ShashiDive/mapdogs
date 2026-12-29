@@ -876,3 +876,13 @@ details.howto[open] summary { margin-bottom: 6px; }
 .minimap { height: 180px; margin: 10px 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; isolation: isolate; }
 .minimap.nopin { height: auto; padding: 14px; color: var(--muted); font-style: italic; }
 .pin-marker.small span { width: 24px; height: 24px; border-width: 2px; }
+/* Clear button inside the link box: tappable, so tinted (NFR-26). */
+.inputwrap { position: relative; }
+.inputwrap input { width: 100%; padding-right: 56px; }
+.clearbtn {
+  position: absolute; top: 50%; right: 6px; transform: translateY(-50%);
+  width: 44px; height: 44px; border: 0; border-radius: 50%;
+  background: var(--leaf); color: var(--neem); font-size: 18px; font-weight: 700; cursor: pointer;
+}
+.clearbtn:active { background: var(--leaf-pressed); }
+.clearbtn[hidden] { display: none; }
