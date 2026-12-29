@@ -377,12 +377,12 @@ function newDraft(mode, dog, flow) {
     pending: null,
     livePromise: null,
     live: null,                             // live location found with the photo
-    pin: null,                              // pin waiting to be confirmed (FR-59, FR-60)
+    pin: null,                              // the pin shown on the location screen
     loc: null,                              // the confirmed location, or a description
     where: { link: '', desc: '' },          // what was typed in the location boxes (FR-57)
-    skipLink: null,                         // a link whose pin was rejected or couldn't be read
-    skipWhy: null,                          // 'rejected' or 'failed'
-    netError: false,                        // the last link check had no connection
+    whereReady: false,                      // photo GPS already looked at
+    linkTried: '',                          // the last link we tried to read
+    linkState: '',                          // '', 'finding', 'failed', 'network', 'bad', 'removed'
     diag: {},                               // FR-64
     checks: {},
     newDog: {},
@@ -535,9 +535,9 @@ screens.more = () => {
   });
 };
 
-// Where was the dog? Camera photos confirm the live pin; library photos
-// go to the location boxes (FR-13, FR-60). A photo's own GPS is stored for
-// admins but no longer places the pin (Appendix A).
+// Where was the dog? Camera photos taken in the app confirm the live pin.
+// Everything else goes to the location screen: the photo's GPS, else a
+// Google Maps link, and a description (location step spec, 29 Dec 2026).
 async function afterPhotos() {
   const first = draft.photos[0];
   draft.nearby = null;   // location may have changed: look again
@@ -546,7 +546,7 @@ async function afterPhotos() {
   draft.diag.first_photo = first.source;
   draft.diag.photo_gps = draft.photos.some((p) => p.exif.lat != null);
 
-  if (first.source === 'camera') {
+  if (first.source === 'camera' && draft.flow === 'camera') {
     if (!draft.livePromise) startLive();
     go('locating');
     const live = await draft.livePromise;
@@ -555,7 +555,6 @@ async function afterPhotos() {
     draft.diag.live_accuracy_m = live ? live.accuracy : null;
     if (live) {
       draft.live = live;
-      draft.pin = { lat: live.lat, lng: live.lng, accuracy: live.accuracy, source: 'live' };
       return go('confirmpin', { replace: true });
     }
     return go('where', { replace: true });
@@ -566,182 +565,253 @@ async function afterPhotos() {
 function afterLocation() {
   if (draft.loc.lat != null) store.set(KEY.lastLoc, JSON.stringify({ lat: draft.loc.lat, lng: draft.loc.lng }));
   if (draft.mode === 'add_more') return sendSighting();
-  go(draft.loc.lat != null ? 'which' : 'whichdesc');   // FR-62: no nearby list without a pin
+  go(draft.loc.lat != null ? 'which' : 'whichdesc');   // no nearby list without a pin
 }
 
 screens.locating = () => busy(t('locating'));
 
-// The two location boxes: a Google Maps link and/or a description (FR-57, FR-58, FR-61).
+const PUNE_KM = 40;
+
+function distanceKm(a, b) {
+  const r = Math.PI / 180;
+  const h = Math.sin(((b.lat - a.lat) * r) / 2) ** 2 +
+    Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(((b.lng - a.lng) * r) / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+function addTiles(L, map) {
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+  }).addTo(map);
+}
+
+function pinIcon(L) {
+  return L.divIcon({ className: 'pin-marker', html: '<span></span>', iconSize: [34, 34], iconAnchor: [17, 40] });
+}
+
+// The location screen: pin (from photo GPS or a link), link box when there
+// is no pin, description always. Next needs a confirmed pin or a description.
 screens.where = () => {
   if (!draft || !draft.photos.length) return goHome();
+  if (!draft.whereReady) {
+    draft.whereReady = true;
+    const withGps = draft.photos.find((p) => p.exif.lat != null && p.exif.lng != null);
+    if (withGps) {
+      const at = { lat: withGps.exif.lat, lng: withGps.exif.lng };
+      draft.pin = { ...at, orig: at, source: 'exif', link: null, confirmed: false };
+    }
+  }
+  const pin = draft.pin;
   const w = draft.where;
+  const pinPart = pin ? `
+      <p class="pin-from">${t(pin.source === 'exif' ? 'where_pin_exif' : 'where_pin_link')}</p>
+      <div class="pinmap"><div id="map" class="map">${t('pin_loading')}</div></div>
+      <p class="fieldnote" id="pin-hint"></p>
+      <div class="pin-actions">
+        <button type="button" class="btn small" data-act="confirmpin"></button>
+        <button type="button" class="btn small secondary" data-act="removepin">${t('where_remove_pin')}</button>
+      </div>` : `
+      <label class="field"><span>${t('where_link_label')}</span>
+        <input id="maplink" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+               maxlength="600" placeholder="${t('where_link_placeholder')}" value="${esc(w.link)}"></label>
+      <p class="fieldnote" id="link-status" role="status"></p>
+      <details class="howto"${w.link ? '' : ' open'}>
+        <summary class="howto-title">${t('where_howto')}</summary>
+        <ol>${[1, 2, 3, 4].map((n) => `<li>${t(`where_step_${n}`)}</li>`).join('')}</ol>
+      </details>`;
   render(page({
     step: 1,
     title: t('where_title'),
-    body: `<label class="field"><span>${t('where_link_label')}</span>
-        <input id="maplink" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
-               enterkeyhint="next" maxlength="600" placeholder="${t('where_link_placeholder')}" value="${esc(w.link)}"></label>
-      <p class="fieldnote" id="link-status" role="status"></p>
-      <div class="howto">
-        <p class="howto-title">${t('where_howto')}</p>
-        <ol>${[1, 2, 3, 4].map((n) => `<li>${t(`where_step_${n}`)}</li>`).join('')}</ol>
-      </div>
+    body: `${pinPart}
       <label class="field"><span>${t('where_desc_label')}</span>
         <textarea id="placedesc" rows="3" maxlength="300" autocapitalize="sentences"
                   placeholder="${t('where_desc_placeholder')}">${esc(w.desc)}</textarea></label>
       <p class="fieldnote" id="desc-status" role="status"></p>`,
     actions: button('next', t('next'), 'primary', 'disabled'),
-  }), { next: whereNext });
-
-  const linkEl = app.querySelector('#maplink');
-  const descEl = app.querySelector('#placedesc');
-  let moved = false;
-  const update = () => {
-    const st = whereState();
-    const linkMsg = app.querySelector('#link-status');
-    const descMsg = app.querySelector('#desc-status');
-    linkMsg.className = 'fieldnote';
-    if (moved) { linkMsg.textContent = t('where_moved'); linkMsg.classList.add('ok'); }
-    else if (st.linkSkipped && draft.skipWhy === 'failed') {
-      linkMsg.textContent = t('where_link_failed') + (st.descOk ? ` ${t('where_link_fallback')}` : '');
-      linkMsg.classList.add('bad');
-    } else if (st.linkSkipped) { linkMsg.textContent = t('where_link_rejected'); linkMsg.classList.add('bad'); }
-    else if (st.linkOk && draft.netError) { linkMsg.textContent = t('where_link_network'); linkMsg.classList.add('bad'); }
-    else if (st.linkOk) { linkMsg.textContent = t('where_link_ok'); linkMsg.classList.add('ok'); }
-    else if (st.linkBad) { linkMsg.textContent = t('where_link_bad'); linkMsg.classList.add('bad'); }
-    else linkMsg.textContent = '';
-    descMsg.className = 'fieldnote';
-    if (st.descShort) { descMsg.textContent = t('where_desc_short'); descMsg.classList.add('bad'); }
-    else if (st.descOk && st.linkOk && !st.linkSkipped) descMsg.textContent = t('where_desc_note');
-    else if (st.descOk) { descMsg.textContent = t('where_desc_ok'); descMsg.classList.add('ok'); }
-    else if (!st.linkOk || st.linkSkipped) descMsg.textContent = t('where_need');
-    else descMsg.textContent = '';
-    app.querySelector('[data-act="next"]').disabled = !st.canGo;
-  };
-  linkEl.addEventListener('input', () => {
-    draft.where.link = linkEl.value;
-    moved = false;
-    draft.netError = false;
-    update();
+  }), {
+    next: whereNext,
+    confirmpin: () => { if (draft.pin) { draft.pin.confirmed = true; refreshWhere(); } },
+    removepin: () => {
+      if (draft.pin && draft.pin.source === 'google_link') draft.linkState = 'removed';
+      draft.pin = null;
+      screens.where();
+    },
   });
+
+  const descEl = app.querySelector('#placedesc');
   descEl.addEventListener('input', () => {
-    // A Google Maps link pasted into the description moves to the link box.
+    // A Google Maps link pasted into the description goes to the link box.
     const found = findLink(descEl.value);
-    if (found && isMapsLink(found) && !linkEl.value.trim()) {
-      linkEl.value = found;
+    const linkEl = app.querySelector('#maplink');
+    if (found && isMapsLink(found) && linkEl && !linkEl.value.trim()) {
       descEl.value = descEl.value.replace(found, '').replace(/\s{2,}/g, ' ').trim()
-        .replace(/^(dropped pin|shared location|my location|location|pin)\W*$/i, '');   // Google's share label
-      draft.where.link = linkEl.value;
-      moved = true;
+        .replace(/^(dropped pin|shared location|my location|location|pin)\W*$/i, '');
+      draft.where.desc = descEl.value;
+      linkEl.value = found;
+      linkEl.dispatchEvent(new Event('input'));
+      return;
     }
     draft.where.desc = descEl.value;
-    update();
+    refreshWhere();
   });
-  update();
+
+  const linkEl = app.querySelector('#maplink');
+  if (linkEl) {
+    let timer = null;
+    linkEl.addEventListener('input', () => {
+      draft.where.link = linkEl.value;
+      clearTimeout(timer);
+      const raw = linkEl.value.trim();
+      const url = findLink(raw) || raw;
+      if (!raw) draft.linkState = '';
+      else if (!isMapsLink(url)) draft.linkState = 'bad';
+      else if (url !== draft.linkTried) {
+        draft.linkState = 'finding';
+        timer = setTimeout(() => readLink(url), 400);
+      }
+      refreshWhere();
+    });
+  }
+
+  if (pin) {
+    loadLeaflet().then((L) => {
+      const el = app.querySelector('#map');
+      if (!el || draft.pin !== pin) return;
+      el.textContent = '';
+      mapInstance = L.map(el).setView([pin.lat, pin.lng], 17);
+      addTiles(L, mapInstance);
+      const marker = L.marker([pin.lat, pin.lng], { icon: pinIcon(L), draggable: true, keyboard: false }).addTo(mapInstance);
+      const moveTo = (ll) => {
+        marker.setLatLng(ll);
+        pin.lat = ll.lat;
+        pin.lng = ll.lng;
+        pin.confirmed = false;   // a moved pin is confirmed again
+        refreshWhere();
+      };
+      marker.on('dragend', () => moveTo(marker.getLatLng()));
+      mapInstance.on('click', (e) => moveTo(e.latlng));
+    }).catch(() => {
+      const el = app.querySelector('#map');
+      if (el) el.innerHTML = `<p class="warn">${t('confirm_map_error')}</p>`;
+    });
+  }
+  refreshWhere();
 };
 
+async function readLink(url) {
+  draft.linkTried = url;
+  try {
+    const spot = await resolveLink(url);
+    if (!draft || stack[stack.length - 1] !== 'where' || draft.linkTried !== url) return;
+    const at = { lat: spot.lat, lng: spot.lng };
+    draft.diag.link_kind = /goo\.gl/i.test(url) ? 'short' : 'long';
+    draft.diag.link_how = spot.how || null;
+    draft.linkState = '';
+    draft.pin = { ...at, orig: at, source: 'google_link', link: url, confirmed: false };
+    screens.where();
+  } catch (e) {
+    if (!draft || stack[stack.length - 1] !== 'where' || draft.linkTried !== url) return;
+    draft.linkState = e.code === 'network' ? 'network' : e.code === 'not_google' ? 'bad' : 'failed';
+    if (e.code === 'network') draft.linkTried = '';   // let them try again
+    refreshWhere();
+  }
+}
+
 function whereState() {
-  const raw = draft.where.link.trim();
-  const url = findLink(raw) || raw;
   const desc = draft.where.desc.trim().replace(/\s+/g, ' ');
-  const linkOk = isMapsLink(url);
-  const linkSkipped = linkOk && draft.skipLink === url;
   const descOk = desc.length >= MIN_DESC;
+  const pin = draft.pin;
   return {
-    url, desc, linkOk, linkSkipped, descOk,
-    linkBad: raw.length > 0 && !linkOk,
+    desc, descOk, pin,
     descShort: desc.length > 0 && !descOk,
-    canGo: (linkOk && !linkSkipped) || descOk,
+    // An unconfirmed pin must be confirmed or removed first.
+    canGo: pin ? pin.confirmed : descOk,
   };
 }
 
-async function whereNext(btn) {
+function refreshWhere() {
+  if (!draft || stack[stack.length - 1] !== 'where') return;
   const st = whereState();
-  if (st.linkOk && !st.linkSkipped) {
-    btn.disabled = true;
-    btn.textContent = t('where_finding');
-    try {
-      const spot = await resolveLink(st.url);
-      if (!draft || stack[stack.length - 1] !== 'where') return;
-      draft.diag.link_kind = /goo\.gl/i.test(st.url) ? 'short' : 'long';
-      draft.pin = { lat: spot.lat, lng: spot.lng, accuracy: null, source: 'link', precise: spot.precise, link: st.url };
-      go('confirmpin');
-    } catch (e) {
-      if (!draft || stack[stack.length - 1] !== 'where') return;
-      btn.textContent = t('next');
-      if (e.code === 'network') {
-        draft.netError = true;
-      } else {
-        draft.skipLink = st.url;   // FR-58: paste again or describe instead
-        draft.skipWhy = 'failed';
-      }
-      app.querySelector('#placedesc').dispatchEvent(new Event('input'));   // refresh messages and Next
-    }
-    return;
+  const set = (sel, text, cls) => {
+    const el = app.querySelector(sel);
+    if (!el) return;
+    el.textContent = text;
+    el.className = `fieldnote${cls ? ` ${cls}` : ''}`;
+  };
+  if (st.pin) {
+    const far = distanceKm(st.pin, PUNE) > PUNE_KM;
+    const hint = st.pin.confirmed ? t('where_pin_confirmed') : t('where_pin_hint');
+    set('#pin-hint', far ? `${t('where_pin_far')} ${hint}` : hint, far ? 'bad' : st.pin.confirmed ? 'ok' : '');
+    const btn = app.querySelector('[data-act="confirmpin"]');
+    btn.textContent = st.pin.confirmed ? t('where_pin_done') : t('where_confirm_pin');
+    btn.disabled = st.pin.confirmed;
+  } else {
+    const msg = { finding: ['where_finding', ''], failed: ['where_link_failed', 'bad'], network: ['where_link_network', 'bad'],
+      bad: ['where_link_bad', 'bad'], removed: ['where_link_removed', ''] }[draft.linkState];
+    set('#link-status', msg ? t(msg[0]) : '', msg ? msg[1] : '');
   }
-  if (st.descOk) {
-    draft.loc = { lat: null, lng: null, accuracy: null, source: 'description' };
-    afterLocation();
-  }
+  if (st.descShort) set('#desc-status', t('where_desc_short'), 'bad');
+  else if (st.pin && !st.pin.confirmed) set('#desc-status', t('where_need_confirm'), '');
+  else if (st.pin) set('#desc-status', t('where_desc_optional'), '');
+  else if (st.descOk) set('#desc-status', t('where_desc_ok'), 'ok');
+  else set('#desc-status', t('where_need'), '');
+  const next = app.querySelector('[data-act="next"]');
+  if (next) next.disabled = !st.canGo;
 }
 
-// Confirm the pin from a link (FR-59) or from the live location (FR-60).
+function whereNext() {
+  const st = whereState();
+  if (!st.canGo) return;
+  const pin = st.pin;
+  draft.loc = pin
+    ? { lat: pin.lat, lng: pin.lng, accuracy: null, source: pin.source, link: pin.link,
+        orig_lat: pin.orig.lat, orig_lng: pin.orig.lng }
+    : { lat: null, lng: null, accuracy: null, source: null, link: null };
+  afterLocation();
+}
+
+// Camera photo taken in the app: confirm the pin at the live location.
 screens.confirmpin = () => {
-  const pin = draft && draft.pin;
-  if (!pin) return goHome();
-  const live = pin.source === 'live';
-  const notes = [];
-  if (live && pin.accuracy) notes.push(t('confirm_accuracy', { m: pin.accuracy }));
-  if (!live && pin.precise === false) notes.push(t('confirm_rough'));
-  if (!live && draft.where.desc.trim()) notes.push(t('where_desc_note'));
+  const live = draft && draft.live;
+  if (!live) return goHome();
   let marker = null;
   let moved = false;
   render(page({
     step: 1,
     title: t('confirm_title'),
-    lead: t(live ? 'confirm_lead_live' : 'confirm_lead_link'),
+    lead: t('confirm_lead_live'),
     body: `<div class="pinmap"><div id="map" class="map">${t('pin_loading')}</div></div>
-      <p class="fieldnote" id="pin-status" role="status">${notes.join(' ')}</p>`,
-    actions: button('yes', t('confirm_yes'), 'primary', 'disabled') +
-      (live ? button('other', t('confirm_other'), 'secondary') : button('no', t('confirm_no'), 'secondary')),
+      <p class="fieldnote" id="pin-status" role="status">${live.accuracy ? t('confirm_accuracy', { m: live.accuracy }) : ''}</p>`,
+    actions: button('yes', t('confirm_yes'), 'primary', 'disabled') + button('other', t('confirm_other'), 'secondary'),
   }), {
     yes: () => {
-      const at = marker ? marker.getLatLng() : { lat: pin.lat, lng: pin.lng };
+      const at = marker ? marker.getLatLng() : live;
       draft.loc = {
-        lat: at.lat,
-        lng: at.lng,
-        accuracy: live && !moved ? pin.accuracy : null,
-        source: live ? (moved ? 'live_moved' : 'live') : 'link',
-        link: live ? null : pin.link,
+        lat: at.lat, lng: at.lng, accuracy: moved ? null : live.accuracy, source: 'live', link: null,
+        orig_lat: live.lat, orig_lng: live.lng,
       };
       afterLocation();
     },
-    no: () => { draft.skipLink = pin.link; draft.skipWhy = 'rejected'; back(); },
     other: () => go('where'),
   });
   loadLeaflet().then((L) => {
     const el = app.querySelector('#map');
     if (!el) return;
     el.textContent = '';
-    mapInstance = L.map(el, { zoomControl: true, attributionControl: true }).setView([pin.lat, pin.lng], 17);
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-    }).addTo(mapInstance);
-    if (live && pin.accuracy && pin.accuracy <= 300) {
-      L.circle([pin.lat, pin.lng], { radius: pin.accuracy, color: '#0F6B5C', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(mapInstance);
+    mapInstance = L.map(el).setView([live.lat, live.lng], 17);
+    addTiles(L, mapInstance);
+    if (live.accuracy && live.accuracy <= 300) {
+      L.circle([live.lat, live.lng], { radius: live.accuracy, color: '#0F6B5C', weight: 1, fillOpacity: 0.08, interactive: false }).addTo(mapInstance);
     }
-    const icon = L.divIcon({ className: 'pin-marker', html: '<span></span>', iconSize: [34, 34], iconAnchor: [17, 40] });
-    marker = L.marker([pin.lat, pin.lng], { icon, draggable: live, keyboard: false }).addTo(mapInstance);
-    if (live) {
-      const markMoved = () => {
-        moved = true;
-        const st = app.querySelector('#pin-status');
-        if (st) st.textContent = t('confirm_moved');
-      };
-      marker.on('dragend', markMoved);
-      mapInstance.on('click', (e) => { marker.setLatLng(e.latlng); markMoved(); });
-    }
+    marker = L.marker([live.lat, live.lng], { icon: pinIcon(L), draggable: true, keyboard: false }).addTo(mapInstance);
+    const markMoved = () => {
+      moved = true;
+      const st = app.querySelector('#pin-status');
+      if (st) st.textContent = t('confirm_moved');
+    };
+    marker.on('dragend', markMoved);
+    mapInstance.on('click', (e) => { marker.setLatLng(e.latlng); markMoved(); });
     app.querySelector('[data-act="yes"]').disabled = false;
   }).catch(() => {
     const el = app.querySelector('#map');
@@ -925,6 +995,7 @@ async function diagnostics(d) {
     photo_gps: d.diag.photo_gps ?? null,
     first_photo: d.diag.first_photo ?? null,
     link_kind: d.diag.link_kind ?? null,
+    link_how: d.diag.link_how ?? null,
   };
 }
 
@@ -961,6 +1032,8 @@ async function sendSighting() {
         location_source: d.loc.source,
         location_text: d.where.desc.trim().replace(/\s+/g, ' ') || null,
         location_link: d.loc.link || null,
+        orig_lat: d.loc.orig_lat ?? null,
+        orig_lng: d.loc.orig_lng ?? null,
         diagnostics: await diagnostics(d),
         captured_at: d.capturedAt,
         ear_notch: d.checks.ear_notch || null,
@@ -1011,7 +1084,7 @@ screens.thanks = () => {
     body = `<p class="lead">${t('thanks_unsure')}</p>`;
   }
   body += `<p class="hint">${t('thanks_review')}</p>`;
-  if (d.loc && d.loc.source === 'description') body += `<p class="hint">${t('thanks_desc')}</p>`;
+  if (d.loc && d.loc.lat == null) body += `<p class="hint">${t('thanks_desc')}</p>`;
   const dog = r.dog_id ? { id: r.dog_id, code: r.dog_code, name: r.dog_name } : null;
   render(page({
     title: t('thanks_title'),
@@ -1092,7 +1165,7 @@ screens.sighting = async () => {
   const rows = [
     d && d.name ? [t('det_id'), esc(d.code)] : null,
     [t('det_sent'), new Date(s.created_at).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })],
-    [t('det_location'), t(`det_loc_${s.location_source}`)],
+    [t('det_location'), t(`det_loc_${s.location_source || 'description'}`)],
     s.location_text ? [t('det_place'), esc(s.location_text)] : null,
     s.has_pin === false && ['screening', 'review'].includes(s.status) ? ['', t('det_no_pin')] : null,
     answer(s.ear_notch) ? [t('det_ear'), answer(s.ear_notch)] : null,

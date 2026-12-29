@@ -865,3 +865,14 @@ h1:focus, h1:focus-visible { outline: none; }
 .placer .searchrow { margin-top: 10px; }
 .placer .card-actions { margin-top: 10px; }
 .locnote { display: block; margin-top: 4px; font-style: italic; }
+
+/* Location step, complete spec (29 Dec 2026) */
+.pin-from { margin: 0 0 8px; font-weight: 600; }
+.pin-actions { display: flex; gap: 10px; margin: 0 0 18px; }
+.pin-actions .btn { flex: 1 1 0; width: auto; min-height: 48px; }
+.pin-actions .btn:disabled { background: var(--paper); border-color: var(--neem); color: var(--neem); opacity: 1; }
+details.howto summary { cursor: pointer; list-style-position: inside; }
+details.howto[open] summary { margin-bottom: 6px; }
+.minimap { height: 180px; margin: 10px 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; isolation: isolate; }
+.minimap.nopin { height: auto; padding: 14px; color: var(--muted); font-style: italic; }
+.pin-marker.small span { width: 24px; height: 24px; border-width: 2px; }

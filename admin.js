@@ -12,9 +12,12 @@ let tab = null;
 let handlers = {};
 let flashMsg = null;
 const counts = { screening: null, review: null };
-const review = { queue: null, urls: {}, chooser: null, chooserDogs: [], chooserUrls: {}, rejecting: null, placing: null };
+const review = { queue: null, urls: {}, chooser: null, chooserDogs: [], chooserUrls: {}, rejecting: null };
 const PUNE = { lat: 18.5204, lng: 73.8567 };
 let placerMap = null;
+let placingId = null;              // the sighting whose pin is being placed or moved
+let miniMaps = [];                 // small maps on each card
+const screening = { q: [], urls: {} };
 const dogs = { search: '', list: null, urls: {}, openId: null, detail: null, detailUrls: {} };
 
 const TABS = [
@@ -99,6 +102,8 @@ function flash(text) { flashMsg = { kind: 'ok', text }; }
 
 function render(content, h = {}) {
   if (placerMap) { placerMap.remove(); placerMap = null; }
+  miniMaps.forEach((m) => m.remove());
+  miniMaps = [];
   handlers = {
     tab: (el) => showTab(el.dataset.value),
     signout: async () => { await api.sb.auth.signOut(); me = null; showLogin(); },
@@ -125,6 +130,7 @@ const loading = () => LOADING;
 
 function showTab(name) {
   tab = name;
+  placingId = null;
   ({ screening: showScreening, review: showReview, dogs: showDogs, export: showExport, activity: showActivity }[name] || showReview)();
 }
 
@@ -206,25 +212,57 @@ function photoTile(p, urls, withFlag, extra = '') {
     </figure>`;
 }
 
-// How the location was given (FR-63).
+// How the location was given: source, link, description, status.
 function locationLine(s) {
   const src = {
-    live: 'phone location, confirmed',
-    live_moved: 'phone location, pin moved by the contributor',
-    link: 'a pasted Google Maps link',
-    description: 'a description only',
-    exif: "photo's GPS",
-    manual: 'pin dropped by hand',
-  }[s.location_source] || s.location_source;
+    exif: "the photo's GPS",
+    google_link: 'a pasted Google Maps link',
+    admin: 'a pin placed or moved by an admin',
+    live: 'the phone location (photo taken in the app)',
+    manual: 'a pin dropped by hand (before December 2026)',
+  }[s.location_source] || 'a description only';
   const acc = s.accuracy_m != null ? `, about ${Math.round(s.accuracy_m)} m` : '';
+  const moved = s.lat != null && s.orig_lat != null && s.location_source !== 'admin' &&
+    (Math.abs(s.lat - s.orig_lat) > 0.00005 || Math.abs(s.lng - s.orig_lng) > 0.00005);
   const link = s.location_link && /^https:\/\//.test(s.location_link)
     ? ` <a href="${esc(s.location_link)}" target="_blank" rel="noopener noreferrer">Their link</a>` : '';
   const pin = s.lat != null
-    ? ` <a href="https://www.google.com/maps?q=${s.lat},${s.lng}" target="_blank" rel="noopener">Open the ${s.pin_placed ? 'placed' : 'exact'} spot</a>${s.pin_placed ? ' <span class="chip ok">Pin placed by admin</span>' : ''}`
+    ? ` <a href="https://www.google.com/maps?q=${s.lat},${s.lng}" target="_blank" rel="noopener">Open the spot</a>`
     : ' <span class="chip review">Needs a pin</span>';
-  const note = s.location_text
-    ? `<span class="locnote">${s.location_source === 'description' ? 'Description' : 'Note'}: “${esc(s.location_text)}”</span>` : '';
-  return `<li>Location from ${src}${acc}${s.accuracy_flag ? ' <span class="chip review">Rough location</span>' : ''}.${link}${pin}${note}</li>`;
+  const status = s.location_status === 'confirmed' ? ' <span class="chip ok">Location confirmed</span>'
+    : ' <span class="chip review">Location needs review</span>';
+  const note = s.location_text ? `<span class="locnote">Description: “${esc(s.location_text)}”</span>` : '';
+  return `<li>Location from ${src}${acc}${moved ? ', pin dragged by the contributor (grey dot = where it started)' : ''}.${status}${link}${pin}${note}</li>`;
+}
+
+// A small map of the pin on each card (spec part 6).
+function miniMap(s) {
+  if (s.id === placingId) return '';
+  if (s.lat == null) return '<div class="minimap nopin">No pin yet. Use Place pin.</div>';
+  return `<div class="minimap" data-mini="${s.id}" data-lat="${s.lat}" data-lng="${s.lng}"
+            data-olat="${s.orig_lat ?? ''}" data-olng="${s.orig_lng ?? ''}">Loading map…</div>`;
+}
+
+async function drawMiniMaps() {
+  const els = [...app.querySelectorAll('[data-mini]')];
+  if (!els.length) return;
+  const L = await loadLeaflet();
+  for (const el of els) {
+    if (!el.isConnected || el.dataset.drawn) continue;
+    el.dataset.drawn = '1';
+    el.textContent = '';
+    const at = [Number(el.dataset.lat), Number(el.dataset.lng)];
+    const m = L.map(el, { zoomControl: false, dragging: false, scrollWheelZoom: false, doubleClickZoom: false,
+      boxZoom: false, keyboard: false, touchZoom: false, attributionControl: true }).setView(at, 16);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; OpenStreetMap',
+    }).addTo(m);
+    if (el.dataset.olat && (Math.abs(el.dataset.olat - at[0]) > 0.00005 || Math.abs(el.dataset.olng - at[1]) > 0.00005)) {
+      L.circleMarker([Number(el.dataset.olat), Number(el.dataset.olng)], { radius: 6, color: '#586174', fillOpacity: 0.6, weight: 1 }).addTo(m);
+    }
+    L.marker(at, { icon: L.divIcon({ className: 'pin-marker small', html: '<span></span>', iconSize: [24, 24], iconAnchor: [12, 29] }) }).addTo(m);
+    miniMaps.push(m);
+  }
 }
 
 function facts(s) {
@@ -247,8 +285,15 @@ async function showScreening() {
   render(loading());
   const q = await api.rpc('admin_queue', { p_status: 'screening' });
   counts.screening = q.length;
-  const urls = await api.photoUrls(q.flatMap((s) => s.photos.map((p) => p.path)));
+  screening.q = q;
+  screening.urls = await api.photoUrls(q.flatMap((s) => s.photos.map((p) => p.path)));
   if (tab !== 'screening') return;
+  paintScreening();
+}
+
+function paintScreening() {
+  const q = screening.q;
+  const urls = screening.urls;
   if (!q.length) {
     return render('<p class="empty">Nothing to screen. New sightings arrive here first, before anyone else sees them.</p>');
   }
@@ -256,11 +301,16 @@ async function showScreening() {
       <p><strong>${q.length}</strong> to screen, oldest first. Delete anything inappropriate, then clear the rest for review.</p>
       ${btn('clearall', `Clear all ${q.length} for review`)}
     </div>
-    ${q.map((s) => `<article class="card">
+    ${q.map((s) => `<article class="card" id="s-${s.id}">
         <div class="card-photos">${s.photos.map((p) => photoTile(p, urls, false)).join('')}</div>
         <div class="card-body">
           <p class="card-title">${choiceLabel(s)}</p>
           ${facts(s)}
+          ${miniMap(s)}
+          <div class="dogrow">
+            ${btn('openplacer', s.lat == null ? 'Place pin' : 'Move pin', 'small', `data-id="${s.id}"`)}
+          </div>
+          ${placingId === s.id ? placerPanel(s) : ''}
           <div class="card-actions">
             ${btn('clear', 'Clear for review', 'secondary', `data-id="${s.id}"`)}
             ${btn('delete', 'Delete', 'danger', `data-id="${s.id}"`)}
@@ -268,6 +318,7 @@ async function showScreening() {
           </div>
         </div>
       </article>`).join('')}`, {
+    ...placerHandlers(() => screening.q, (nq) => { screening.q = nq; }, paintScreening),
     clearall: async (el) => {
       el.disabled = true;
       const n = await api.rpc('screen_clear', { p_ids: q.map((s) => s.id) });
@@ -294,6 +345,54 @@ async function showScreening() {
     },
     block: (el) => toggleBlock(el, showScreening),
   });
+  afterPaint(q);
+}
+
+// Shared by Screening and Review: open, close and save the pin placer.
+function placerHandlers(getQ, setQ, repaint) {
+  return {
+    openplacer: (el) => {
+      placingId = el.dataset.id;
+      review.chooser = null;
+      review.rejecting = null;
+      repaint();
+      document.getElementById(`s-${el.dataset.id}`)?.scrollIntoView({ block: 'start' });
+    },
+    closeplacer: () => { placingId = null; repaint(); },
+    placelink: async () => {
+      const input = app.querySelector('#placelink');
+      const errEl = app.querySelector('#place-error');
+      const url = findLink(input.value) || input.value.trim();
+      errEl.hidden = true;
+      if (!isMapsLink(url)) { errEl.textContent = "That doesn't look like a Google Maps link."; errEl.hidden = false; return; }
+      try {
+        const spot = await resolveLink(url);
+        if (placerMap) placerMap.setView([spot.lat, spot.lng], 18);
+      } catch (e) {
+        errEl.textContent = e.code === 'network' ? "Couldn't check the link. Try again." : "Couldn't find a spot in that link.";
+        errEl.hidden = false;
+      }
+    },
+    saveplace: async (el) => {
+      if (!placerMap) return;
+      el.disabled = true;
+      const c = placerMap.getCenter();
+      const updated = await api.rpc('admin_set_location', { p_submission: el.dataset.id, p_lat: c.lat, p_lng: c.lng });
+      setQ(getQ().map((x) => (x.id === updated.id ? updated : x)));
+      placingId = null;
+      flash('Pin saved. Source is now admin.');
+      repaint();
+    },
+  };
+}
+
+function afterPaint(q) {
+  const placing = placingId && q.find((x) => x.id === placingId);
+  if (placing) initPlacer(placing).catch(() => {
+    const el = document.getElementById('placemap');
+    if (el) el.textContent = "Couldn't load the map. Check the internet connection.";
+  });
+  drawMiniMaps().catch(() => {});
 }
 
 async function toggleBlock(el, after) {
@@ -367,7 +466,7 @@ function placerPanel(s) {
 async function initPlacer(s) {
   const L = await loadLeaflet();
   const el = document.getElementById('placemap');
-  if (!el || review.placing !== s.id) return;
+  if (!el || placingId !== s.id) return;
   el.textContent = '';
   const start = s.lat != null ? { lat: s.lat, lng: s.lng } : PUNE;
   placerMap = L.map(el).setView([start.lat, start.lng], s.lat != null ? 17 : 13);
@@ -391,16 +490,17 @@ function paintReview() {
         <div class="card-body">
           <p class="card-title">${choiceLabel(s)}</p>
           ${facts(s)}
+          ${miniMap(s)}
           <div class="dogrow">
             ${s.dog ? `<span>Dog: <strong>${dogLabel(s.dog)}</strong></span>` : '<span class="chip review">No dog chosen yet</span>'}
             ${btn('openchooser', s.dog ? 'Change dog' : 'Choose dog', 'small', `data-id="${s.id}"`)}
           </div>
           ${review.chooser === s.id ? chooserPanel(s) : ''}
           <div class="dogrow">
-            ${s.lat == null ? '<span class="chip review">Not on the map yet</span>' : '<span>Pin set</span>'}
+            ${s.lat == null ? '<span class="chip review">No pin: approving needs one</span>' : ''}
             ${btn('openplacer', s.lat == null ? 'Place pin' : 'Move pin', 'small', `data-id="${s.id}"`)}
           </div>
-          ${review.placing === s.id ? placerPanel(s) : ''}
+          ${placingId === s.id ? placerPanel(s) : ''}
           ${review.rejecting === s.id ? `<div class="reasons"><p class="label">Reason for rejecting</p>
               <div class="chiprow">${REASONS.map((r) => `<button type="button" class="fchip" data-act="reject" data-id="${s.id}" data-reason="${esc(r)}">${r}</button>`).join('')}</div>
               ${btn('cancelreject', 'Cancel', 'ghost')}</div>` : `
@@ -421,7 +521,7 @@ function paintReview() {
       const s = q.find((x) => x.id === el.dataset.id);
       review.chooser = s.id;
       review.rejecting = null;
-      review.placing = null;
+      placingId = null;
       review.chooserDogs = await api.rpc('admin_dogs', { p_search: null, p_lat: s.lat, p_lng: s.lng });
       review.chooserUrls = await api.photoUrls(review.chooserDogs.map((d) => d.thumb_path));
       paintReview();
@@ -440,47 +540,16 @@ function paintReview() {
     pickdog: async (el) => setDog(Number(el.dataset.dog), null),
     newdog: async () => setDog(null, app.querySelector('#newname').value.trim()),
     closechooser: () => { review.chooser = null; paintReview(); },
-    openplacer: (el) => {
-      review.placing = el.dataset.id;
-      review.chooser = null;
-      review.rejecting = null;
-      paintReview();
-      document.getElementById(`s-${el.dataset.id}`)?.scrollIntoView({ block: 'start' });
-    },
-    closeplacer: () => { review.placing = null; paintReview(); },
-    placelink: async () => {
-      const input = app.querySelector('#placelink');
-      const errEl = app.querySelector('#place-error');
-      const url = findLink(input.value) || input.value.trim();
-      errEl.hidden = true;
-      if (!isMapsLink(url)) { errEl.textContent = "That doesn't look like a Google Maps link."; errEl.hidden = false; return; }
-      try {
-        const spot = await resolveLink(url);
-        if (placerMap) placerMap.setView([spot.lat, spot.lng], 18);
-      } catch (e) {
-        errEl.textContent = e.code === 'network' ? "Couldn't check the link. Try again." : "Couldn't find a spot in that link.";
-        errEl.hidden = false;
-      }
-    },
-    saveplace: async (el) => {
-      if (!placerMap) return;
-      el.disabled = true;
-      const c = placerMap.getCenter();
-      const updated = await api.rpc('admin_set_location', { p_submission: el.dataset.id, p_lat: c.lat, p_lng: c.lng });
-      review.queue = review.queue.map((x) => (x.id === updated.id ? updated : x));
-      review.placing = null;
-      flash('Pin saved.');
-      paintReview();
-    },
+    ...placerHandlers(() => review.queue, (nq) => { review.queue = nq; }, paintReview),
     approve: async (el) => {
       el.disabled = true;
       await api.rpc('review_approve', { p_id: el.dataset.id });
       review.queue = q.filter((s) => s.id !== el.dataset.id);
       counts.review = review.queue.length;
-      flash('Approved. It now shows on the public map.');
+      flash('Approved. The location is confirmed and shows on the public map.');
       paintReview();
     },
-    startreject: (el) => { review.rejecting = el.dataset.id; review.chooser = null; review.placing = null; paintReview(); },
+    startreject: (el) => { review.rejecting = el.dataset.id; review.chooser = null; placingId = null; paintReview(); },
     cancelreject: () => { review.rejecting = null; paintReview(); },
     reject: async (el) => {
       await api.rpc('review_reject', { p_id: el.dataset.id, p_reason: el.dataset.reason });
@@ -492,11 +561,7 @@ function paintReview() {
     },
     block: (el) => toggleBlock(el, showReview),
   });
-  const placing = review.placing && q.find((x) => x.id === review.placing);
-  if (placing) initPlacer(placing).catch(() => {
-    const el = document.getElementById('placemap');
-    if (el) el.textContent = "Couldn't load the map. Check the internet connection.";
-  });
+  afterPaint(q);
 }
 
 async function setDog(dogId, newName) {
