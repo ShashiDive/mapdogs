@@ -381,6 +381,8 @@ function newDraft(mode, dog, flow) {
     loc: null,                              // the confirmed location, or a description
     where: { link: '', desc: '' },          // what was typed in the location boxes (FR-57)
     skipLink: null,                         // a link whose pin was rejected or couldn't be read
+    skipWhy: null,                          // 'rejected' or 'failed'
+    netError: false,                        // the last link check had no connection
     diag: {},                               // FR-64
     checks: {},
     newDog: {},
@@ -587,8 +589,7 @@ screens.where = () => {
       <label class="field"><span>${t('where_desc_label')}</span>
         <textarea id="placedesc" rows="3" maxlength="300" autocapitalize="sentences"
                   placeholder="${t('where_desc_placeholder')}">${esc(w.desc)}</textarea></label>
-      <p class="fieldnote" id="desc-status" role="status"></p>
-      <p class="warn" id="where-error" role="alert" hidden></p>`,
+      <p class="fieldnote" id="desc-status" role="status"></p>`,
     actions: button('next', t('next'), 'primary', 'disabled'),
   }), { next: whereNext });
 
@@ -601,7 +602,11 @@ screens.where = () => {
     const descMsg = app.querySelector('#desc-status');
     linkMsg.className = 'fieldnote';
     if (moved) { linkMsg.textContent = t('where_moved'); linkMsg.classList.add('ok'); }
-    else if (st.linkSkipped) { linkMsg.textContent = t('where_link_rejected'); linkMsg.classList.add('bad'); }
+    else if (st.linkSkipped && draft.skipWhy === 'failed') {
+      linkMsg.textContent = t('where_link_failed') + (st.descOk ? ` ${t('where_link_fallback')}` : '');
+      linkMsg.classList.add('bad');
+    } else if (st.linkSkipped) { linkMsg.textContent = t('where_link_rejected'); linkMsg.classList.add('bad'); }
+    else if (st.linkOk && draft.netError) { linkMsg.textContent = t('where_link_network'); linkMsg.classList.add('bad'); }
     else if (st.linkOk) { linkMsg.textContent = t('where_link_ok'); linkMsg.classList.add('ok'); }
     else if (st.linkBad) { linkMsg.textContent = t('where_link_bad'); linkMsg.classList.add('bad'); }
     else linkMsg.textContent = '';
@@ -616,7 +621,7 @@ screens.where = () => {
   linkEl.addEventListener('input', () => {
     draft.where.link = linkEl.value;
     moved = false;
-    app.querySelector('#where-error').hidden = true;
+    draft.netError = false;
     update();
   });
   descEl.addEventListener('input', () => {
@@ -653,7 +658,6 @@ function whereState() {
 async function whereNext(btn) {
   const st = whereState();
   if (st.linkOk && !st.linkSkipped) {
-    const errEl = app.querySelector('#where-error');
     btn.disabled = true;
     btn.textContent = t('where_finding');
     try {
@@ -665,16 +669,13 @@ async function whereNext(btn) {
     } catch (e) {
       if (!draft || stack[stack.length - 1] !== 'where') return;
       btn.textContent = t('next');
-      btn.disabled = false;
       if (e.code === 'network') {
-        errEl.textContent = t('where_link_network');
+        draft.netError = true;
       } else {
         draft.skipLink = st.url;   // FR-58: paste again or describe instead
-        errEl.textContent = t('where_link_failed') + (st.descOk ? ` ${t('where_link_fallback')}` : '');
-        app.querySelector('#maplink').dispatchEvent(new Event('input'));
-        btn.disabled = !st.descOk;
+        draft.skipWhy = 'failed';
       }
-      errEl.hidden = false;
+      app.querySelector('#placedesc').dispatchEvent(new Event('input'));   // refresh messages and Next
     }
     return;
   }
@@ -715,7 +716,7 @@ screens.confirmpin = () => {
       };
       afterLocation();
     },
-    no: () => { draft.skipLink = pin.link; back(); },
+    no: () => { draft.skipLink = pin.link; draft.skipWhy = 'rejected'; back(); },
     other: () => go('where'),
   });
   loadLeaflet().then((L) => {

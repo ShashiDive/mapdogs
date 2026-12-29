@@ -35,7 +35,8 @@ function toUrl(s, base) {
 }
 
 const NUM = '(-?\\d{1,3}(?:\\.\\d+)?)';
-const PAIR = new RegExp(`^\\s*(?:loc:)?\\s*${NUM}\\s*,\\s*${NUM}`);
+const DEC = '(-?\\d{1,3}\\.\\d+)';
+const PAIR = new RegExp(`^\\s*(?:loc:)?\\s*${DEC}\\s*,\\s*${DEC}`);
 
 function valid(lat, lng) {
   return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
@@ -104,18 +105,24 @@ function coordsFromUrl(u) {
 }
 
 // Last resort: the coordinates inside the Google Maps page itself.
+// Place links shared from iPhones carry the place's name, not its
+// coordinates (?q=Name&ftid=...), so the coordinates come from the page.
 function coordsFromHtml(html) {
   const patterns = [
-    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
-    /markers=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/,
-    /center=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/,
-    /\/@(-?\d+\.\d+),(-?\d+\.\d+),\d+(?:\.\d+)?z/,
-    /\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]/,
+    ['marker', /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/, true],
+    ['markers', /markers=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/, true],
+    ['center', /center=(-?\d+\.\d+)(?:%2C|%2c|,)(-?\d+\.\d+)/, false],
+    ['ll', /[?&;]ll=(-?\d+\.\d+)(?:%2C|,)(-?\d+\.\d+)/, false],
+    ['at', /\/@(-?\d+\.\d+),(-?\d+\.\d+),\d+(?:\.\d+)?z/, false],
+    ['nullnull', /\[null,null,(-?\d+\.\d+),(-?\d+\.\d+)\]/, true],
   ];
-  for (const re of patterns) {
+  for (const [name, re, precise] of patterns) {
     const m = re.exec(html);
-    if (m && valid(+m[1], +m[2])) return { lat: +m[1], lng: +m[2], precise: re === patterns[0] || re === patterns[1] };
+    if (m && valid(+m[1], +m[2])) return { lat: +m[1], lng: +m[2], precise, how: name };
   }
+  // window.APP_INITIALIZATION_STATE=[[[zoom,lng,lat] : the map's centre, longitude first.
+  const m = /APP_INITIALIZATION_STATE=\[\[\[(-?\d+(?:\.\d+)?),(-?\d+\.\d+),(-?\d+\.\d+)\]/.exec(html);
+  if (m && valid(+m[3], +m[2])) return { lat: +m[3], lng: +m[2], precise: false, how: 'appstate' };
   return null;
 }
 
@@ -127,7 +134,7 @@ async function fetchOnce(u) {
       redirect: 'manual',
       signal: ctrl.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Mobile Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
         'Accept-Language': 'en-IN,en;q=0.8',
         Accept: 'text/html,application/xhtml+xml',
       },
@@ -153,22 +160,30 @@ async function readSome(res) {
 }
 
 // Follows the link (Google hosts only) until it finds coordinates.
-async function resolve(start) {
+async function resolve(start, hops) {
   let u = start;
   for (let hop = 0; hop <= MAX_HOPS; hop++) {
     const found = coordsFromUrl(u);
-    if (found) return found;
+    if (found) { hops.push({ url: u.href.slice(0, 300), found: 'in the address' }); return found; }
     if (hop === MAX_HOPS) break;
     const res = await fetchOnce(u);
+    const type = res.headers.get('content-type') || '';
+    hops.push({ url: u.href.slice(0, 300), status: res.status, type: type.slice(0, 40) });
     if (res.status >= 300 && res.status < 400) {
       const next = toUrl(res.headers.get('location') || '', u);
-      if (!next || !allowed(next)) return { error: 'not_google' };
+      if (!next || !allowed(next)) {
+        hops.push({ url: String(res.headers.get('location') || '').slice(0, 300), refused: true });
+        return { error: 'not_google' };
+      }
       u = next;
       continue;
     }
-    if (res.status === 200 && /text\/html/i.test(res.headers.get('content-type') || '')) {
+    if (res.status === 200 && /text\/html/i.test(type)) {
       const html = await readSome(res);
-      return coordsFromHtml(html) || { error: 'no_location' };
+      const found = coordsFromHtml(html);
+      hops[hops.length - 1].html_chars = html.length;
+      hops[hops.length - 1].found = found ? found.how : 'nothing';
+      return found || { error: 'no_location' };
     }
     return { error: 'no_location' };
   }
@@ -192,14 +207,22 @@ async function handler(req, res) {
   if (!raw || raw.length > 600) return send(res, 400, { error: 'not_google' });
   const u = toUrl(raw.trim());
   if (!u || !allowed(u)) return send(res, 400, { error: 'not_google' });
+  // ?debug=1 also shows the steps taken (Google addresses only), to help
+  // fix links that can't be read. Failures are written to Vercel's logs.
+  const debug = (req.query && req.query.debug === '1') || /[?&]debug=1\b/.test(req.url || '');
+  const hops = [];
   try {
-    const out = await resolve(u);
-    if (out.error) return send(res, out.error === 'not_google' ? 400 : 422, out);
+    const out = await resolve(u, hops);
+    if (out.error) {
+      console.log('maps-link failed', out.error, JSON.stringify(hops));
+      return send(res, out.error === 'not_google' ? 400 : 422, debug ? { ...out, hops } : out);
+    }
     const lat = Math.round(out.lat * 1e6) / 1e6;
     const lng = Math.round(out.lng * 1e6) / 1e6;
-    return send(res, 200, { lat, lng, precise: !!out.precise }, true);
-  } catch (_) {
-    return send(res, 502, { error: 'fetch_failed' });
+    return send(res, 200, debug ? { lat, lng, precise: !!out.precise, hops } : { lat, lng, precise: !!out.precise }, !debug);
+  } catch (e) {
+    console.log('maps-link error', String(e), JSON.stringify(hops));
+    return send(res, 502, debug ? { error: 'fetch_failed', detail: String(e).slice(0, 200), hops } : { error: 'fetch_failed' });
   }
 }
 
